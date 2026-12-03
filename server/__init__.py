@@ -36,7 +36,9 @@ from server.lib.disaster_dashboard import get_disaster_dashboard_data
 from server.lib.feature_flags import assign_spanner_cohort
 from server.lib.feature_flags import DATA_OVERVIEW_FEATURE_FLAG
 from server.lib.feature_flags import ENABLE_NL_AGENT_DETECTOR
+from server.lib.feature_flags import filter_by_feature_flag
 from server.lib.feature_flags import is_feature_enabled
+from server.lib.feature_flags import VIEW_TRANSITIONS_FEATURE_FLAG
 import server.lib.i18n as i18n
 from server.lib.nl.common.bad_words import EMPTY_BANNED_WORDS
 from server.lib.nl.common.bad_words import load_bad_words
@@ -101,13 +103,6 @@ def _get_api_key(env_keys=[], gcp_project='', gcp_path=''):
       f'No key found in the [{",".join(env_keys)}] environment variable(s), nor at "{gcp_path}" of the configured GCP project.'
   )
   return ''
-
-
-def _enable_datagemma() -> bool:
-  """Returns whether to enable the DataGemma UI for this instance. 
-  This UI should only be enabled for internal instances.
-  """
-  return os.environ.get('ENABLE_DATAGEMMA') == 'true'
 
 
 def register_routes_base_dc(app):
@@ -176,26 +171,6 @@ def register_routes_sustainability(app):
       )
 
 
-def register_routes_datagemma(app, cfg):
-  # Set the gemini api key
-  app.config['GEMINI_API_KEY'] = _get_api_key(['GEMINI_API_KEY'],
-                                              cfg.SECRET_PROJECT,
-                                              'gemini-api-key')
-  # Set the DC NL api key
-  app.config['DC_NL_API_KEY'] = _get_api_key(['DC_NL_API_KEY'],
-                                             cfg.SECRET_PROJECT,
-                                             'dc-nl-api-key')
-  if not app.config['GEMINI_API_KEY'] or not app.config['DC_NL_API_KEY']:
-    app.logger.warning('DataGemma routes not registered due to missing API key')
-    return
-
-  # Install blueprint for DataGemma page
-  from server.routes.dev_datagemma import api as dev_datagemma_api
-  app.register_blueprint(dev_datagemma_api.bp)
-  from server.routes.dev_datagemma import html as dev_datagemma_html
-  app.register_blueprint(dev_datagemma_html.bp)
-
-
 def register_routes_common(app):
   # apply blueprints for main app
   from server.routes import static
@@ -203,9 +178,6 @@ def register_routes_common(app):
 
   from server.routes.browser import html as browser_html
   app.register_blueprint(browser_html.bp)
-
-  from server.routes.factcheck import html as factcheck_html
-  app.register_blueprint(factcheck_html.bp)
 
   from server.routes.explore import html as explore_html
   app.register_blueprint(explore_html.bp)
@@ -338,9 +310,6 @@ def create_app():
   if cfg.SHOW_SUSTAINABILITY:
     register_routes_sustainability(app)
 
-  if _enable_datagemma():
-    register_routes_datagemma(app, cfg)
-
   if is_feature_enabled(DATA_OVERVIEW_FEATURE_FLAG, app):
     from server.routes.data_overview import html as data_overview_html
     app.register_blueprint(data_overview_html.bp)
@@ -471,6 +440,11 @@ def create_app():
 
   app.config['HEADER_JSON_PATH'] = header_json_path
   app.config['FOOTER_JSON_PATH'] = footer_json_path
+  # Same-origin path prefixes whose navigations to/from DC pages get a
+  # cross-document view transition (see base.html), when the
+  # view_transitions flag is on.
+  app.config['VIEW_TRANSITIONS'] = [] if cfg.CUSTOM else libutil.get_json(
+      "config/base/view_transitions.json")
 
   # Set whether to filter stat vars with low geographic coverage in the
   # map and scatter tools.
@@ -515,12 +489,16 @@ def create_app():
   # Provides locale and other common parameters in all templates
   @app.context_processor
   def inject_common_parameters():
-    header_menu = libutil.get_json(app.config['HEADER_JSON_PATH'])
+    header_menu = filter_by_feature_flag(
+        libutil.get_json(app.config['HEADER_JSON_PATH']), request)
     footer_menu = libutil.get_json(app.config['FOOTER_JSON_PATH'])
+    view_transitions = app.config['VIEW_TRANSITIONS'] if is_feature_enabled(
+        VIEW_TRANSITIONS_FEATURE_FLAG, request=request) else []
 
     common_variables = {
         'HEADER_MENU': json.dumps(header_menu),
         'FOOTER_MENU': json.dumps(footer_menu),
+        'VIEW_TRANSITION_PATHS': [t['path'] for t in view_transitions],
     }
     locale_variable = dict(locale=get_locale())
     return {**common_variables, **locale_variable}
